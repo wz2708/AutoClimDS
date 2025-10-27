@@ -21,6 +21,7 @@ import uuid
 import os
 import sys
 import re
+import time
 import traceback
 import warnings
 from typing import Dict, List, Any, Optional, Tuple, Union
@@ -4091,36 +4092,47 @@ class AddS3PathToDatasetTool(BaseTool):
         return metadata
 
 # --- Create NASA CMR Data Acquisition Agent ---
-def emit_event(evt_type: str, **payload):
-    print(f'[EVT]{json.dumps({"type": evt_type, "payload": payload}, ensure_ascii=False)}', flush=True)
+def emit(evt): print(f"[EVT]{json.dumps(evt, ensure_ascii=False)}", flush=True)
+
+def now(): return datetime.utcnow().isoformat() + "Z"
+
 class JsonlEventCallback(BaseCallbackHandler):
-    def on_llm_new_token(self, token: str, **kwargs):
-        # Streaming token (front-end frame rendering, low latency)
-        emit_event("token", text=token)
+    def __init__(self):
+        self._stack = []
 
     def on_agent_action(self, action, **kwargs):
-        # ReAct: Action / Action Input
-        # action.tool, action.tool_input
-        emit_event("tool_start", name=str(action.tool))
-        # Only used as log, do not rewrite the text
-        emit_event("tool_log", text=f"Action Input: {action.tool_input}")
+        name = str(action.tool)
+        t0 = time.perf_counter()
+        self._stack.append({"name": name, "t0": t0})
+        emit("tool_start", name=name, input=str(action.tool_input))
 
     def on_tool_start(self, serialized, input_str, **kwargs):
-        # LangChain Tool callback (some versions will go here first)
         name = (serialized or {}).get("name") or "tool"
-        emit_event("tool_start", name=name)
-        if input_str:
-            emit_event("tool_log", text=f"Action Input: {input_str}")
+        t0 = time.perf_counter()
+        self._stack.append({"name": name, "t0": t0})
+        emit("tool_start", name=name, input=str(input_str) if input_str else None)
 
     def on_tool_end(self, output, **kwargs):
-        # Observation
-        if output:
-            emit_event("tool_log", text=str(output))
+        out_str = str(output) if output is not None else ""
+        preview = out_str[:500]
+        name = self._stack[-1]["name"] if self._stack else "tool"
+        t0   = self._stack[-1]["t0"]  if self._stack else time.perf_counter()
+        if self._stack: self._stack.pop()
+        dur_ms = (time.perf_counter() - t0) * 1000.0
+        emit("tool_end", name=name, ok=True, error=None, duration_ms=round(dur_ms, 2),
+                   output_preview=preview)
+
+    def on_tool_error(self, error: Exception, **kwargs):
+        name = self._stack[-1]["name"] if self._stack else "tool"
+        t0   = self._stack[-1]["t0"]  if self._stack else time.perf_counter()
+        if self._stack: self._stack.pop()
+        dur_ms = (time.perf_counter() - t0) * 1000.0
+        emit("tool_end", name=name, ok=False, error=str(error), duration_ms=round(dur_ms, 2))
 
     def on_agent_finish(self, finish, **kwargs):
-        # ReAct: Final Answer
         final_text = getattr(finish, "return_values", {}).get("output") or str(finish)
-        emit_event("final", text=final_text)
+        emit("final", text=final_text)
+
 
 def create_nasa_cmr_agent():
     """Create the NASA CMR Data Acquisition LangChain agent"""
@@ -4474,3 +4486,5 @@ if __name__ == "__main__":
         print("   - Neptune Analytics is not accessible")
         print("   - S3 access is not available")
         print("   - Required Python packages are not installed")
+
+
